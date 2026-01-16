@@ -10,16 +10,14 @@ from openpyxl.styles import Font as XLFont, Alignment as XLAlignment
 
 def process_txt_file(input_file_path, output_folder, task_id):
     """
-    核心处理函数 (Web 后端版)
-    整合了新的正则规则、Footer文案和Excel样式，去除了GUI依赖。
+    核心处理函数 (逻辑优化版)
+    能够处理包含 '$' 的小标题 (如 $1 products)
+    能够处理名称中包含 '$' 的商品 (如 $2 products. 27pcs. $54)
     """
     
-    # === 1. 文件名生成 (保持时间戳格式) ===
-    # 格式：Sophia_20231027_142030.xlsx (年月日_时分秒)
+    # === 1. 文件名生成 ===
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     excel_name = f"Sophia_{timestamp}.xlsx"
-    
-    # Word 文件名保持带 ID 防止冲突
     docx_name = f"Sophia_doc_{task_id[:4]}.docx" 
     
     docx_path = os.path.join(output_folder, docx_name)
@@ -44,8 +42,13 @@ def process_txt_file(input_file_path, output_folder, task_id):
 
     excel_rows = []
     
-    # === 3. 更新后的正则 (支持 bag/bags 等单位) ===
-    pattern_full = re.compile(r"(.+?)\s+([\d.]+(?:kg|pcs|set|p|bag|bags)?\.?)\s*\$([\d.]+)")
+    # === 3. 正则表达式 ===
+    # 完整格式：名称 + 数量 + 价格
+    # 解释：(.+?) 匹配名称，直到遇到数量
+    pattern_full = re.compile(r"(.+?)\s+([\d.]+(?:kg|pcs|set|p|bag|bags|num)?\.?)\s*\$([\d.]+)")
+    
+    # 简短格式：名称 + 价格 (名称必须在 $ 前面)
+    # 解释：(.+?) 匹配名称，直到遇到最后的 $数字
     pattern_short = re.compile(r"(.+?)\s*\$([\d.]+)")
 
     try:
@@ -73,51 +76,70 @@ def process_txt_file(input_file_path, output_folder, task_id):
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         excel_rows.append(('category', name))
 
-    # === 4. 逐行处理逻辑 ===
+    # === 4. 逐行处理逻辑 (核心修改部分) ===
     for idx, line in enumerate(lines, 1):
         total_lines += 1
         text = line.strip()
         if not text:
             continue
 
-        # 如果包含多个 '$'，报错
-        if text.count('$') > 1:
-            error_lines.append(f"[Line {idx}] ❌ 含有多个 $，无法处理：{text}")
-            continue
+        # 【修改点1】 删除了 "if text.count('$') > 1" 的报错检查
+        # 只要正则能匹配上，哪怕有10个$我们也认为是合法的商品
 
         m_full = pattern_full.match(text)
         m_short = pattern_short.match(text)
 
-        # 分类标题判断规则：不是完整/简短商品行，且不含 '$'
-        if not m_full and not m_short and ('$' not in text):
+        # --- 优先级 1: 先尝试匹配商品 ---
+        if m_full:
+            # 完整商品 (有数量)
+            # 例如: "$2 products. 27pcs. $54" -> Name="$2 products.", Qty="27pcs.", Price="54"
+            name, qty, price = m_full.groups()
+            
+            # 写入逻辑
+            row_cells = table.add_row().cells
+            row_cells[0].text = name.strip()
+            row_cells[1].text = qty.strip()
+            row_cells[2].text = f"${price.strip()}"
+            excel_rows.append(('item', name.strip(), qty.strip(), price.strip()))
+            
+            try:
+                grand_total += float(price)
+                valid_lines += 1
+            except:
+                error_lines.append(f"[Line {idx}] ⚠️ 价格转换失败：{price}")
+            continue
+
+        elif m_short:
+            # 简短商品 (无数量)
+            # 例如: "Small gift $5"
+            name, price = m_short.groups()
+            
+            # 排除一种特殊情况：如果名称是空的或者看起来像标题
+            # 但正则通常要求 $ 前面有字符，所以 "$1 products" 不会匹配到这里(因为$在最前面)
+            
+            row_cells = table.add_row().cells
+            row_cells[0].text = name.strip()
+            row_cells[1].text = ""
+            row_cells[2].text = f"${price.strip()}"
+            excel_rows.append(('item', name.strip(), "", price.strip()))
+            
+            try:
+                grand_total += float(price)
+                valid_lines += 1
+            except:
+                error_lines.append(f"[Line {idx}] ⚠️ 价格转换失败：{price}")
+            continue
+
+        # --- 优先级 2: 如果不是商品，判断是否为小标题 ---
+        # 【修改点2】 新的判断逻辑：
+        # 如果整行完全没有 '$' (如 "Lapis Angel") -> 是标题
+        # 或者，如果整行以 '$' 开头 (如 "$1 products") -> 是标题
+        if ('$' not in text) or text.startswith('$'):
             insert_category_title(text)
             continue
 
-        if m_full:
-            name, qty, price = m_full.groups()
-        elif m_short:
-            name, price = m_short.groups()
-            qty = ""
-        else:
-            error_lines.append(f"[Line {idx}] ❌ 格式无法解析：{text}")
-            continue
-
-        # 写入 Word 表格
-        row_cells = table.add_row().cells
-        row_cells[0].text = name.strip()
-        row_cells[1].text = qty.strip()
-        row_cells[2].text = f"${price.strip()}"
-        
-        # 缓存 Excel 数据
-        excel_rows.append(('item', name.strip(), qty.strip(), price.strip()))
-
-        # 金额计算
-        try:
-            price_val = float(price)
-            grand_total += price_val
-            valid_lines += 1
-        except Exception:
-            error_lines.append(f"[Line {idx}] ⚠️ 价格转换失败：{price}")
+        # --- 优先级 3: 既不是商品也不是标题 -> 报错 ---
+        error_lines.append(f"[Line {idx}] ❌ 格式无法解析：{text}")
 
     # === 5. Word 收尾 ===
     row = table.add_row()
@@ -138,7 +160,7 @@ def process_txt_file(input_file_path, output_folder, task_id):
     footer_run.font.size = Pt(10)
     doc.save(docx_path)
 
-    # === 6. Excel 生成 (应用新样式) ===
+    # === 6. Excel 生成 ===
     wb = Workbook()
     ws = wb.active
     try:
@@ -150,22 +172,18 @@ def process_txt_file(input_file_path, output_folder, task_id):
     ws.column_dimensions['B'].width = 15
     ws.column_dimensions['C'].width = 15
 
-    # 表头
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=3)
     title_cell = ws.cell(row=1, column=1, value=doc_title.upper())
     title_cell.font = XLFont(name="Times New Roman", bold=True, size=14)
     title_cell.alignment = XLAlignment(horizontal='center', vertical='center')
 
     headers = ['Name', 'Quantity', 'Price']
-    header_row_idx = 2
     for col, h in enumerate(headers, start=1):
-        c = ws.cell(row=header_row_idx, column=col, value=h)
+        c = ws.cell(row=2, column=col, value=h)
         c.font = XLFont(name="Times New Roman", bold=True)
         c.alignment = XLAlignment(horizontal='center', vertical='center')
 
-    row_idx = header_row_idx + 1
-
-    # 写入数据
+    row_idx = 3
     for entry in excel_rows:
         typ = entry[0]
         if typ == 'category':
@@ -194,37 +212,22 @@ def process_txt_file(input_file_path, output_folder, task_id):
     gt_cell.alignment = XLAlignment(horizontal='center', vertical='center')
     row_idx = end_gt_row + 1
 
-    # === 7. 新的 Footer 文案和样式 ===
+    # Footer
     footer_text = (
         "Invoice prepared by Sophia\n"
         f"Invoice date: {datetime.now().strftime('%d %B %Y')}\n"
         "Thank you for supporting me — it means a lot. Wishing you all the best.\n"
         "If you have any queries regarding this invoice, please contact us.\n"
     )
-    
-    start_footer_row = row_idx
-    end_footer_row = row_idx + 1
-    ws.merge_cells(
-        start_row=start_footer_row,
-        start_column=1,
-        end_row=end_footer_row,
-        end_column=3
-    )
-    footer_cell = ws.cell(row=start_footer_row, column=1, value=footer_text)
+    ws.merge_cells(start_row=row_idx, start_column=1, end_row=row_idx+1, end_column=3)
+    footer_cell = ws.cell(row=row_idx, column=1, value=footer_text)
     footer_cell.font = XLFont(name="Times New Roman", bold=True)
-    footer_cell.alignment = XLAlignment(
-        horizontal='left',
-        vertical='top',
-        wrap_text=True
-    )
-    
-    # 调整行高防止文字被遮挡
-    for r in range(start_footer_row, end_footer_row + 1):
+    footer_cell.alignment = XLAlignment(horizontal='left', vertical='top', wrap_text=True)
+    for r in range(row_idx, row_idx + 2):
         ws.row_dimensions[r].height = 30
 
     wb.save(excel_path)
 
-    # === 8. 返回数据 (保持 app.py 兼容性) ===
     return {
         "success": True,
         "total_lines": total_lines,
